@@ -8,7 +8,8 @@ jobs running inside your Sonarr/Radarr Docker containers.
 
 - Queries Emby and Jellyfin sessions for active streams; each service is shown only when its API key is configured, so you can run either or both
 - Displays user, client, device, title, progress, and play state (playing/paused)
-- Shows running ffmpeg encodes inside remote Docker containers over SSH (Sonarr/Radarr)
+- Shows running ffmpeg encodes inside remote Docker containers over SSH (Sonarr/Radarr, or any container, including ones without `ps` such as Jellyfin)
+- Optionally shows the output of a status command for a long-running batch job on the encoding host
 - Supports series names for TV episodes
 - Colorized terminal output (auto-disabled when piped)
 - No external Python dependencies — uses only the standard library
@@ -67,10 +68,16 @@ JELLYFIN_API_KEY=your_jellyfin_api_key_here
 ENCODE_SSH_HOST=
 ENCODE_CONTAINERS=sonarr,radarr
 ENCODE_USE_SUDO=false
+# Optional: command run on ENCODE_SSH_HOST, shown under "Batch"
+ENCODE_BATCH_CMD=
 ```
 
 Each section appears only when configured: a server shows up only if its API key is
-set, and encoding checks run only if `ENCODE_SSH_HOST` is set.
+set, encoding checks run only if `ENCODE_SSH_HOST` is set, and the Batch section
+appears only if `ENCODE_BATCH_CMD` is set too.
+
+Jellyfin 12 and later accept the API key only in the
+`Authorization: MediaBrowser Token="<key>"` header, which is what this tool sends.
 
 ## Usage
 
@@ -92,6 +99,10 @@ Example output:
 ┌─ Encoding (media-host) ──────────────
   1. ⚙  Encoding: The.Movie.2024.mkv
      Container: radarr  PID: 1234  Elapsed: 00:08:42
+
+┌─ Batch ─────────────────────────────
+  service: active
+  1200 done, 340 still to do
 
 ── Streams: 1  Encodes: 1
 ```

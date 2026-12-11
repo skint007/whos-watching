@@ -61,6 +61,9 @@ ENCODE_SSH_HOST = os.environ.get("ENCODE_SSH_HOST", "")
 ENCODE_CONTAINERS = os.environ.get("ENCODE_CONTAINERS", "sonarr,radarr")
 # Use sudo for docker commands (set to "true" if user is not in docker group)
 ENCODE_USE_SUDO = os.environ.get("ENCODE_USE_SUDO", "true").lower() in ("true", "1", "yes")
+# Optional command run on ENCODE_SSH_HOST whose output is shown under "Batch"
+# (e.g. the status of a library re-processing job). Leave empty to skip.
+ENCODE_BATCH_CMD = os.environ.get("ENCODE_BATCH_CMD", "")
 
 # ── Colors ───────────────────────────────────────────────────────────────────
 
@@ -165,25 +168,58 @@ def configured_services() -> list[dict]:
             "name": "Jellyfin",
             "color": C.BLUE,
             "url": f"{JELLYFIN_URL}/Sessions",
-            "headers": {"X-Emby-Token": JELLYFIN_API_KEY},
+            # Jellyfin 12 accepts only the Authorization header; the legacy
+            # X-Emby-Token header and api_key query parameter return 401.
+            "headers": {"Authorization": f'MediaBrowser Token="{JELLYFIN_API_KEY}"'},
         })
     return services
 
 
 # ── Encoding (mp4_automator / ffmpeg) ────────────────────────────────────────
 
+# Runs inside the container (fed to `sh -s` on stdin, so no nested quoting).
+# Lists ffmpeg processes as "<pid> <elapsed secs> <argv>", with argv joined by
+# \x1f so arguments containing spaces survive intact. Reads /proc directly
+# because some images (e.g. jellyfin) ship without `ps`.
+FFMPEG_PROBE_SH = r"""
+hz=$(getconf CLK_TCK 2>/dev/null) || hz=100
+[ -n "$hz" ] || hz=100
+up=$(cut -d' ' -f1 /proc/uptime); up=${up%.*}
+for d in /proc/[0-9]*; do
+  c=$(cat "$d/comm" 2>/dev/null) || continue
+  case "$c" in ffmpeg*) ;; *) continue ;; esac
+  st=$(cut -d')' -f2- "$d/stat" 2>/dev/null | cut -d' ' -f21)
+  case "$st" in ''|*[!0-9]*) continue ;; esac
+  printf '%s %s ' "${d#/proc/}" "$((up - st / hz))"
+  tr '\000' '\037' < "$d/cmdline" 2>/dev/null
+  echo
+done
+"""
+
+MEDIA_SUFFIX_RE = re.compile(r"\.(original|temp)$", re.IGNORECASE)
+
+
+def ffmpeg_input_name(argv: list[str]) -> str:
+    """Return the basename of ffmpeg's first -i input, or "Unknown"."""
+    for flag, value in zip(argv, argv[1:]):
+        if flag == "-i":
+            # Jellyfin passes inputs as file:<path>; SMA stages as <name>.original
+            path = value.removeprefix("file:")
+            return MEDIA_SUFFIX_RE.sub("", Path(path).name) or "Unknown"
+    return "Unknown"
+
+
 def check_encoding(container: str) -> list[dict]:
     """Check for running ffmpeg processes inside a Docker container via SSH."""
     try:
-        # Get full ffmpeg command lines from the container
         sudo = "sudo " if ENCODE_USE_SUDO else ""
         result = subprocess.run(
             [
                 "ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes",
                 ENCODE_SSH_HOST,
-                f"{sudo}docker exec {container} ps -eo pid,etimes,args 2>/dev/null"
+                f"{sudo}docker exec -i {container} sh -s",
             ],
-            capture_output=True, text=True, timeout=15,
+            input=FFMPEG_PROBE_SH, capture_output=True, text=True, timeout=15,
         )
         if result.returncode != 0:
             print(f"  {C.RED}✗ Could not reach container '{container}' on {ENCODE_SSH_HOST}{C.RESET}")
@@ -193,32 +229,18 @@ def check_encoding(container: str) -> list[dict]:
         return []
 
     encodes = []
-    for line in result.stdout.strip().splitlines():
-        if "ffmpeg" not in line or "ps -eo" in line:
-            continue
-
-        parts = line.strip().split(None, 2)
+    for line in result.stdout.splitlines():
+        parts = line.split(" ", 2)
         if len(parts) < 3:
             continue
 
-        pid, elapsed_str, cmdline = parts
+        pid, elapsed_str, raw_argv = parts
         try:
-            elapsed_secs = int(elapsed_str)
+            elapsed_secs = max(0, int(elapsed_str))
         except ValueError:
             elapsed_secs = 0
 
-        # Try to extract input filename from -i argument
-        input_file = "Unknown"
-        m = re.search(r'-i\s+"?([^"]+)"?', cmdline)
-        if m:
-            input_file = Path(m.group(1)).name
-        else:
-            # Fallback: grab last argument that looks like a media file
-            tokens = cmdline.split()
-            for token in reversed(tokens):
-                if re.search(r'\.(mkv|mp4|avi|m4v|ts|wmv)$', token, re.IGNORECASE):
-                    input_file = Path(token).name
-                    break
+        input_file = ffmpeg_input_name(raw_argv.rstrip("\x1f").split("\x1f"))
 
         # Format elapsed time
         hours, remainder = divmod(elapsed_secs, 3600)
@@ -245,6 +267,30 @@ def print_encodes(encodes: list[dict]) -> None:
         print(f"  {C.BOLD}{i}.{C.RESET} {C.YELLOW}⚙  Encoding{C.RESET}: {C.WHITE}{C.BOLD}{e['file']}{C.RESET}")
         print(f"     Container: {C.CYAN}{e['container']}{C.RESET}  PID: {e['pid']}  Elapsed: {C.MAGENTA}{e['elapsed']}{C.RESET}")
         print()
+
+
+def print_batch_status() -> None:
+    """Run ENCODE_BATCH_CMD on the encoding host and print its output indented."""
+    try:
+        result = subprocess.run(
+            ["ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes",
+             ENCODE_SSH_HOST, ENCODE_BATCH_CMD],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError) as e:
+        print(f"  {C.RED}✗ Batch status command failed: {e}{C.RESET}\n")
+        return
+
+    lines = result.stdout.rstrip().splitlines()
+    if result.returncode != 0:
+        err = result.stderr.strip().splitlines()
+        print(f"  {C.RED}✗ Batch status command exited {result.returncode}"
+              f"{': ' + err[-1] if err else ''}{C.RESET}")
+    if not lines and result.returncode == 0:
+        print(f"  {C.DIM}(no output){C.RESET}")
+    for line in lines:
+        print(f"  {line}")
+    print()
 
 
 # ── Output ───────────────────────────────────────────────────────────────────
@@ -305,6 +351,10 @@ def main() -> None:
         for container in containers:
             all_encodes.extend(check_encoding(container))
         print_encodes(all_encodes)
+
+        if ENCODE_BATCH_CMD:
+            section_header("Batch", C.YELLOW)
+            print_batch_status()
 
     # ── Summary ──
 
