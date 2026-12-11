@@ -101,8 +101,8 @@ Example output:
      Container: radarr  PID: 1234  Elapsed: 00:08:42
 
 ┌─ Batch ─────────────────────────────
-  service: active
-  1200 done, 340 still to do
+  Service:   running for 2h 5m
+  Plan:      1,200 / 1,540 files (78%), 340 left
 
 ── Streams: 1  Encodes: 1
 ```

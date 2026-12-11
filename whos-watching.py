@@ -260,7 +260,7 @@ def check_encoding(container: str) -> list[dict]:
 def print_encodes(encodes: list[dict]) -> None:
     """Pretty-print active encoding jobs."""
     if not encodes:
-        print(f"  {C.DIM}No active encodes.{C.RESET}")
+        print(f"  {C.DIM}No active encodes.{C.RESET}\n")
         return
 
     for i, e in enumerate(encodes, 1):
@@ -304,7 +304,7 @@ def section_header(label: str, color: str) -> None:
 def print_streams(service: str, streams: list[dict]) -> None:
     """Pretty-print active streams for a service."""
     if not streams:
-        print(f"  {C.DIM}No active streams.{C.RESET}")
+        print(f"  {C.DIM}No active streams.{C.RESET}\n")
         return
 
     for i, s in enumerate(streams, 1):
